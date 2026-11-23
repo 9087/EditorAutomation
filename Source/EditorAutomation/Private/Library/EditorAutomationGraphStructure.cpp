@@ -20,6 +20,7 @@
 #include "K2Node_Event.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_MacroInstance.h"
+#include "K2Node_MathExpression.h"
 #include "K2Node_StructOperation.h"
 #include "K2Node_Timeline.h"
 #include "K2Node_Variable.h"
@@ -131,6 +132,7 @@ namespace
 		FunctionObj->SetStringField(TEXT("ownerClassPath"), Owner != nullptr ? Owner->GetPathName() : FString());
 		FunctionObj->SetStringField(TEXT("ownerCppName"), Owner != nullptr ? CppTypeName(Owner) : TEXT("Global"));
 		FunctionObj->SetBoolField(TEXT("static"), Function->HasAnyFunctionFlags(FUNC_Static));
+		FunctionObj->SetBoolField(TEXT("latent"), Function->HasMetaData(TEXT("Latent")));
 		TArray<TSharedPtr<FJsonValue>> Parameters;
 		for (TFieldIterator<FProperty> It(Function); It; ++It)
 		{
@@ -221,6 +223,10 @@ namespace
 		if (const UK2Node_Timeline* Timeline = Cast<UK2Node_Timeline>(Node))
 		{
 			NodeObj->SetStringField(TEXT("timelineName"), Timeline->TimelineName.ToString());
+		}
+		if (const UK2Node_MathExpression* MathExpression = Cast<UK2Node_MathExpression>(Node))
+		{
+			NodeObj->SetStringField(TEXT("mathExpression"), MathExpression->Expression);
 		}
 		if (const UK2Node_DynamicCast* CastNode = Cast<UK2Node_DynamicCast>(Node))
 		{
