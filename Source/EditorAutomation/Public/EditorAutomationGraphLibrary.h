@@ -96,20 +96,18 @@ public:
 		TArray<FEditorAutomationGraphPinInfo>& OutPins);
 
 	/**
-	 * Convert one regular Blueprint (K2) graph as compact TypeScript-like pseudocode.
+	 * Return the full Blueprint graph structure as JSON, for converters running outside
+	 * the editor (the DSH adapter converts it to TypeScript-like pseudocode).
 	 *
-	 * Supports event/function entries, exec chains, Branch, Sequence, function calls,
-	 * variable reads/writes, Select, Cast and literals. Unsupported nodes are emitted
-	 * as comments. Animation and material graphs are rejected: their execution models
-	 * are not the K2 exec model.
+	 * Unlike GetGraphNodes/GetNodePins this is one bulk call: all ubergraph pages and
+	 * function graphs, every node with its pins, links and the semantic metadata a
+	 * converter needs (function signature, variable scope, macro and composite graphs,
+	 * struct type, timeline name).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
-	static FEditorAutomationResult ConvertGraphToTypeScript(
-		UEdGraph* Graph,
-		bool bRecursive,
-		int32& OutNodeCount,
-		int32& OutLineCount,
-		FString& OutTypescript);
+	static FEditorAutomationResult GetBlueprintGraphStructure(
+		UBlueprint* Blueprint,
+		FString& OutStructureJson);
 
 	/** Add a function-call node; returns the new node path through OutNodeObjectPath. */
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
