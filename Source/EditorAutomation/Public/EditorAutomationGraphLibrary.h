@@ -95,6 +95,22 @@ public:
 		UEdGraphNode* Node,
 		TArray<FEditorAutomationGraphPinInfo>& OutPins);
 
+	/**
+	 * Convert one regular Blueprint (K2) graph as compact TypeScript-like pseudocode.
+	 *
+	 * Supports event/function entries, exec chains, Branch, Sequence, function calls,
+	 * variable reads/writes, Select, Cast and literals. Unsupported nodes are emitted
+	 * as comments. Animation and material graphs are rejected: their execution models
+	 * are not the K2 exec model.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
+	static FEditorAutomationResult ConvertGraphToTypeScript(
+		UEdGraph* Graph,
+		bool bRecursive,
+		int32& OutNodeCount,
+		int32& OutLineCount,
+		FString& OutTypescript);
+
 	/** Add a function-call node; returns the new node path through OutNodeObjectPath. */
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
 	static FEditorAutomationResult AddCallFunctionNode(
