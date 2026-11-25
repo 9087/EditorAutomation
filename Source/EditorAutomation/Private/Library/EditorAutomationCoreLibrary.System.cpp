@@ -154,6 +154,21 @@ FEditorAutomationResult UEditorAutomationCoreLibrary::CaptureScreenshot(
 			TEXT("No PIE game viewport is available."),
 			TEXT("Start PIE before capturing the game viewport."));
 	}
+
+	// Screenshot capture must be observational: bring the PIE viewport forward and
+	// give it Slate keyboard focus, but never touch PlayerController cursor state or
+	// input mode. FocusPIEViewport() deliberately changes game input (game-only mode
+	// hides the cursor), so it must not be reused for taking a screenshot.
+	if (const TSharedPtr<SViewport> ViewportWidget = GEngine->GameViewport->GetGameViewportWidget())
+	{
+		FSlateApplication& SlateApp = FSlateApplication::Get();
+		if (const TSharedPtr<SWindow> ViewportWindow = SlateApp.FindWidgetWindow(ViewportWidget.ToSharedRef()))
+		{
+			ViewportWindow->BringToFront(/*bForce=*/true);
+		}
+		SlateApp.SetKeyboardFocus(ViewportWidget, EFocusCause::SetDirectly);
+	}
+
 	FScreenshotRequest::RequestScreenshot(ResolvedPath, bShowUI, /*bAddFilenameSuffix=*/false);
 	OutFilePath = ResolvedPath;
 	return FEditorAutomationResult::Success();

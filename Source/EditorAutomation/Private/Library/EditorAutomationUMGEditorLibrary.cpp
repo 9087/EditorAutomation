@@ -18,9 +18,12 @@
 #include "EditorAutomationBlueprintLibrary.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "WidgetBlueprintEditor.h"
+#include "WidgetBlueprintEditorUtils.h"
 #include "BlueprintModes/WidgetBlueprintApplicationModes.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Editor.h"
+
+#include <type_traits>
 
 namespace
 {
@@ -51,6 +54,216 @@ namespace
 	UWidgetTree* WidgetTreeOf(UWidget* Widget)
 	{
 		return Widget != nullptr ? Widget->GetTypedOuter<UWidgetTree>() : nullptr;
+	}
+
+	/**
+	 * Any object already living under the WidgetTree with this name.
+	 *
+	 * FindWidget() only walks widgets attached to the root, but ConstructWidget()
+	 * allocates in the WidgetTree's outer and therefore also collides with detached
+	 * widgets. NewObject() treats a same-name object of a different class as a fatal
+	 * error, so the name must be checked against every object in that outer, not just
+	 * the attached tree.
+	 */
+	UObject* FindWidgetTreeNamedObject(UWidgetTree* Tree, const FName WidgetName)
+	{
+		if (Tree == nullptr || WidgetName.IsNone()) return nullptr;
+		return StaticFindObject(UObject::StaticClass(), Tree, *WidgetName.ToString());
+	}
+
+	/** A unique widget name in this tree, including detached widgets that still reserve their names. */
+	FString MakeUniqueWidgetName(UWidgetTree* Tree, const FString& BaseName)
+	{
+		FString Base = BaseName.IsEmpty() ? TEXT("Widget") : BaseName;
+		FString Candidate = Base;
+		int32 Suffix = 1;
+		while (Tree->FindWidget(FName(*Candidate)) != nullptr
+			|| FindWidgetTreeNamedObject(Tree, FName(*Candidate)) != nullptr)
+		{
+			Candidate = FString::Printf(TEXT("%s_%d"), *Base, Suffix++);
+		}
+		return Candidate;
+	}
+
+	/** Load a UPanelWidget subclass suitable for wrapping or replacing a widget. */
+	UClass* LoadPanelWidgetClass(const FString& WidgetClassPath, FEditorAutomationResult& OutError)
+	{
+		UClass* WidgetClass = LoadClass<UWidget>(nullptr, *WidgetClassPath);
+		if (WidgetClass == nullptr)
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::NotFound,
+				FString::Printf(TEXT("Widget class '%s' was not found."), *WidgetClassPath),
+				TEXT("Pass a UMG panel class path, e.g. /Script/UMG.VerticalBox."));
+			return nullptr;
+		}
+		if (!WidgetClass->IsChildOf(UPanelWidget::StaticClass()))
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::InvalidArgument,
+				FString::Printf(TEXT("Widget class '%s' is not a UPanelWidget subclass."), *WidgetClass->GetPathName()),
+				TEXT("Wrap/Replace need a container class, e.g. /Script/UMG.VerticalBox or /Script/UMG.Border."));
+			return nullptr;
+		}
+		if (WidgetClass->HasAnyClassFlags(CLASS_Abstract))
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::InvalidArgument,
+				FString::Printf(TEXT("Widget class '%s' is abstract."), *WidgetClass->GetPathName()),
+				TEXT("Pass a concrete UMG panel class."));
+			return nullptr;
+		}
+		return WidgetClass;
+	}
+
+	/** Construct one widget with a validated unique name. */
+	UWidget* ConstructNamedWidget(
+		UWidgetTree* Tree,
+		UClass* WidgetClass,
+		const FString& RequestedName,
+		const FString& AutoBaseName,
+		FString& OutName,
+		FEditorAutomationResult& OutError)
+	{
+		const bool bExplicitName = !RequestedName.IsEmpty();
+		const FString Name = bExplicitName ? RequestedName : MakeUniqueWidgetName(Tree, AutoBaseName);
+		if (bExplicitName
+			&& (Tree->FindWidget(FName(*Name)) != nullptr
+				|| FindWidgetTreeNamedObject(Tree, FName(*Name)) != nullptr))
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::InvalidArgument,
+				FString::Printf(TEXT("Widget name '%s' is already used."), *Name),
+				TEXT("Pass a unique widget name (detached widgets under the same WidgetTree also reserve their names)."));
+			return nullptr;
+		}
+
+		UWidget* Widget = Tree->ConstructWidget<UWidget>(WidgetClass, FName(*Name));
+		if (Widget == nullptr)
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::EditorRefused,
+				TEXT("Could not construct the widget."));
+			return nullptr;
+		}
+		OutName = Name;
+		return Widget;
+	}
+
+	/** Rename one template widget out of the way so its name can be reused. */
+	void RetireWidget(UWidget* Widget)
+	{
+		if (Widget == nullptr) return;
+		Widget->Rename(nullptr, GetTransientPackage(), REN_DoNotDirty | REN_DontCreateRedirectors);
+	}
+
+	// UE 5.6+ keeps UWidgetBlueprint::WidgetVariableNameToGuidMap in sync from the
+	// editor hierarchy through these hooks. Widgets constructed directly with
+	// UWidgetTree::ConstructWidget bypass that path, so the first compile sees an
+	// incomplete map and ValidateAndFixUpVariableGuids assigns fresh, non-deterministic
+	// GUIDs. Detect the hooks instead of guarding on an engine version, because some
+	// branches backport only part of the API.
+	template <typename T, typename = void>
+	struct THasWidgetVariableAdded : std::false_type
+	{
+	};
+
+	template <typename T>
+	struct THasWidgetVariableAdded<T, std::void_t<
+		decltype(std::declval<T*>()->OnVariableAdded(std::declval<const FName&>()))>> : std::true_type
+	{
+	};
+
+	template <typename T, typename = void>
+	struct THasWidgetVariableGuidMap : std::false_type
+	{
+	};
+
+	template <typename T>
+	struct THasWidgetVariableGuidMap<T, std::void_t<
+		decltype(std::declval<T*>()->WidgetVariableNameToGuidMap)>> : std::true_type
+	{
+	};
+
+	template <typename T, typename = void>
+	struct THasWidgetVariableRemoved : std::false_type
+	{
+	};
+
+	template <typename T>
+	struct THasWidgetVariableRemoved<T, std::void_t<
+		decltype(std::declval<T*>()->OnVariableRemoved(std::declval<const FName&>()))>> : std::true_type
+	{
+	};
+
+	template <typename T, typename = void>
+	struct THasWidgetVariableRenamed : std::false_type
+	{
+	};
+
+	template <typename T>
+	struct THasWidgetVariableRenamed<T, std::void_t<
+		decltype(std::declval<T*>()->OnVariableRenamed(
+			std::declval<const FName&>(),
+			std::declval<const FName&>()))>> : std::true_type
+	{
+	};
+
+	template <typename TBlueprint>
+	bool WidgetVariableGuidMapContains(TBlueprint* Blueprint, const FName& VariableName)
+	{
+		if constexpr (THasWidgetVariableGuidMap<TBlueprint>::value)
+		{
+			return Blueprint->WidgetVariableNameToGuidMap.Contains(VariableName);
+		}
+		return false;
+	}
+
+	template <typename TBlueprint>
+	void NotifyWidgetVariableAdded(TBlueprint* Blueprint, const FName& VariableName)
+	{
+		// OnVariableAdded allocates a new GUID. Never call it for a name that is
+		// already mapped: replacement can reuse the old name and must keep its GUID.
+		if constexpr (THasWidgetVariableGuidMap<TBlueprint>::value)
+		{
+			if (Blueprint->WidgetVariableNameToGuidMap.Contains(VariableName)) return;
+		}
+		if constexpr (THasWidgetVariableAdded<TBlueprint>::value)
+		{
+			Blueprint->OnVariableAdded(VariableName);
+		}
+	}
+
+	template <typename TBlueprint>
+	void NotifyWidgetVariableRemoved(TBlueprint* Blueprint, const FName& VariableName)
+	{
+		if constexpr (THasWidgetVariableGuidMap<TBlueprint>::value)
+		{
+			if (!Blueprint->WidgetVariableNameToGuidMap.Contains(VariableName)) return;
+		}
+		if constexpr (THasWidgetVariableRemoved<TBlueprint>::value)
+		{
+			Blueprint->OnVariableRemoved(VariableName);
+		}
+	}
+
+	template <typename TBlueprint>
+	void NotifyWidgetVariableRenamed(TBlueprint* Blueprint, const FName& OldName, const FName& NewName)
+	{
+		if constexpr (THasWidgetVariableGuidMap<TBlueprint>::value)
+		{
+			if (!Blueprint->WidgetVariableNameToGuidMap.Contains(OldName))
+			{
+				// No saved GUID to move (for example a legacy widget created before
+				// the hooks were wired up); record the new name instead.
+				NotifyWidgetVariableAdded(Blueprint, NewName);
+				return;
+			}
+		}
+		if constexpr (THasWidgetVariableRenamed<TBlueprint>::value)
+		{
+			Blueprint->OnVariableRenamed(OldName, NewName);
+		}
 	}
 
 	void MarkOwningBlueprintDirty(UWidget* Widget)
@@ -205,7 +418,9 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddRootWidget(
 			FString::Printf(TEXT("Widget class '%s' was not found."), *WidgetClassPath),
 			TEXT("Pass a UMG widget class path, e.g. /Script/UMG.VerticalBox."));
 	}
-	if (WidgetName.IsNone() || Blueprint->WidgetTree->FindWidget(WidgetName) != nullptr)
+	if (WidgetName.IsNone()
+		|| Blueprint->WidgetTree->FindWidget(WidgetName) != nullptr
+		|| FindWidgetTreeNamedObject(Blueprint->WidgetTree, WidgetName) != nullptr)
 	{
 		return UMGEditorFailure(TEXT("WidgetName is empty or already used."));
 	}
@@ -218,6 +433,7 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddRootWidget(
 	}
 	Blueprint->WidgetTree->RootWidget = Root;
 	Blueprint->Modify();
+	NotifyWidgetVariableAdded(Blueprint, WidgetName);
 	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 	OutWidgetPath = Root->GetPathName();
 	return FEditorAutomationResult::Success();
@@ -323,12 +539,14 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddWidget(
 			FString::Printf(TEXT("Widget class '%s' was not found."), *WidgetClassPath),
 			TEXT("Pass a UMG widget class path, e.g. /Script/UMG.TextBlock."));
 	}
-	if (WidgetName.IsNone() || Tree->FindWidget(WidgetName) != nullptr)
+	if (WidgetName.IsNone()
+		|| Tree->FindWidget(WidgetName) != nullptr
+		|| FindWidgetTreeNamedObject(Tree, WidgetName) != nullptr)
 	{
 		return UMGEditorFailure(
 			EEditorAutomationResultCode::InvalidArgument,
 			FString::Printf(TEXT("Widget name '%s' is empty or already used."), *WidgetName.ToString()),
-			TEXT("Pass a unique widget name."));
+			TEXT("Pass a unique widget name (detached widgets under the same WidgetTree also reserve their names)."));
 	}
 
 	UWidget* NewWidget = Tree->ConstructWidget<UWidget>(WidgetClass, WidgetName);
@@ -371,6 +589,265 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddWidget(
 	}
 
 	MarkOwningBlueprintDirty(NewWidget);
+	if (UWidgetBlueprint* Blueprint = NewWidget->GetTypedOuter<UWidgetBlueprint>())
+	{
+		NotifyWidgetVariableAdded(Blueprint, NewWidget->GetFName());
+	}
+	OutWidgetPath = NewWidget->GetPathName();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::WrapWidget(
+	UWidget* Widget,
+	const FString& WrapperClassPath,
+	FName WidgetName,
+	FString& OutWidgetPath)
+{
+	UWidgetTree* Tree = WidgetTreeOf(Widget);
+	UWidgetBlueprint* Blueprint = Widget != nullptr ? Widget->GetTypedOuter<UWidgetBlueprint>() : nullptr;
+	if (Widget == nullptr || Tree == nullptr || Blueprint == nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Widget is invalid or not owned by a WidgetBlueprint."),
+			TEXT("Pass a template widget object path from GetWidgetTree."));
+	}
+
+	FEditorAutomationResult Error;
+	UClass* WrapperClass = LoadPanelWidgetClass(WrapperClassPath, Error);
+	if (WrapperClass == nullptr) return Error;
+
+	int32 ChildIndex = INDEX_NONE;
+	UPanelWidget* Parent = Tree->FindWidgetParent(Widget, ChildIndex);
+	const TScriptInterface<INamedSlotInterface> NamedSlotHost =
+		FWidgetBlueprintEditorUtils::FindNamedSlotHostForContent(Widget, Tree);
+	const bool bIsRoot = Tree->RootWidget == Widget;
+	if (NamedSlotHost.GetObject() == nullptr && Parent == nullptr && !bIsRoot)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Widget is not in a panel slot, root position, or named slot."),
+			TEXT("Only attached widgets and the root widget can be wrapped."));
+	}
+
+	FString WrapperName;
+	UWidget* WrapperWidget = ConstructNamedWidget(
+		Tree,
+		WrapperClass,
+		WidgetName.IsNone() ? FString() : WidgetName.ToString(),
+		TEXT("Wrapper"),
+		WrapperName,
+		Error);
+	if (WrapperWidget == nullptr) return Error;
+
+	UPanelWidget* Wrapper = Cast<UPanelWidget>(WrapperWidget);
+	if (Wrapper == nullptr || !Wrapper->CanAddMoreChildren())
+	{
+		Tree->RemoveWidget(WrapperWidget);
+		RetireWidget(WrapperWidget);
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Wrapper class '%s' cannot accept a child."), *WrapperClass->GetPathName()),
+			TEXT("Choose a container class that accepts at least one child."));
+	}
+
+	bool bPlaced = false;
+	if (NamedSlotHost.GetObject() != nullptr)
+	{
+		bPlaced = FWidgetBlueprintEditorUtils::ReplaceNamedSlotHostContent(Widget, NamedSlotHost, Wrapper);
+	}
+	else if (Parent != nullptr)
+	{
+		bPlaced = Parent->ReplaceChildAt(ChildIndex, Wrapper);
+	}
+	else
+	{
+		Tree->RootWidget = Wrapper;
+		bPlaced = true;
+	}
+
+	if (!bPlaced)
+	{
+		Tree->RemoveWidget(Wrapper);
+		RetireWidget(Wrapper);
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::EditorRefused,
+			TEXT("Could not place the wrapper in the widget's current slot."));
+	}
+
+	if (Wrapper->AddChild(Widget) == nullptr)
+	{
+		// The wrapper is empty and was validated as able to accept a child; this is
+		// only reachable if the container class overrides child handling.
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::EditorRefused,
+			TEXT("Wrapper was created but could not accept the wrapped widget."));
+	}
+
+	Tree->Modify();
+	Blueprint->Modify();
+	NotifyWidgetVariableAdded(Blueprint, Wrapper->GetFName());
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	OutWidgetPath = Wrapper->GetPathName();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::ReplaceWidget(
+	UWidget* Widget,
+	const FString& ReplacementClassPath,
+	FName WidgetName,
+	FString& OutWidgetPath)
+{
+	UWidgetTree* Tree = WidgetTreeOf(Widget);
+	UWidgetBlueprint* Blueprint = Widget != nullptr ? Widget->GetTypedOuter<UWidgetBlueprint>() : nullptr;
+	if (Widget == nullptr || Tree == nullptr || Blueprint == nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Widget is invalid or not owned by a WidgetBlueprint."),
+			TEXT("Pass a template widget object path from GetWidgetTree."));
+	}
+
+	FEditorAutomationResult Error;
+	UClass* ReplacementClass = LoadPanelWidgetClass(ReplacementClassPath, Error);
+	if (ReplacementClass == nullptr) return Error;
+
+	const UPanelWidget* ReplacementCDO = Cast<UPanelWidget>(ReplacementClass->GetDefaultObject());
+	if (ReplacementCDO == nullptr || !ReplacementCDO->CanHaveMultipleChildren())
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Replacement class '%s' cannot hold multiple children."), *ReplacementClass->GetPathName()),
+			TEXT("Replace With only accepts panels that can preserve all existing children (e.g. VerticalBox, CanvasPanel)."));
+	}
+
+	// Replacing deletes the old template; generated widget variables and property
+	// bindings would point at a class that no longer exists or has a different type.
+	if (Widget->bIsVariable)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Widget '%s' is exposed as a variable and cannot be replaced safely."), *Widget->GetName()),
+			TEXT("Clear 'Is Variable' on the widget first, or wrap it instead of replacing it."));
+	}
+	for (const FDelegateEditorBinding& Binding : Blueprint->Bindings)
+	{
+		if (Binding.ObjectName == Widget->GetFName())
+		{
+			return UMGEditorFailure(
+				EEditorAutomationResultCode::InvalidArgument,
+				FString::Printf(TEXT("Widget '%s' has a Blueprint property/animation binding and cannot be replaced safely."), *Widget->GetName()),
+				TEXT("Remove the binding first, or wrap the widget instead of replacing it."));
+		}
+	}
+
+	int32 ChildIndex = INDEX_NONE;
+	UPanelWidget* Parent = Tree->FindWidgetParent(Widget, ChildIndex);
+	const TScriptInterface<INamedSlotInterface> NamedSlotHost =
+		FWidgetBlueprintEditorUtils::FindNamedSlotHostForContent(Widget, Tree);
+	const bool bIsRoot = Tree->RootWidget == Widget;
+	if (NamedSlotHost.GetObject() == nullptr && Parent == nullptr && !bIsRoot)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Widget is not in a panel slot, root position, or named slot."),
+			TEXT("Only attached widgets and the root widget can be replaced."));
+	}
+
+	const FString OldName = Widget->GetName();
+	const FString FinalName = WidgetName.IsNone() ? OldName : WidgetName.ToString();
+	if (FinalName != OldName && FindWidgetTreeNamedObject(Tree, FName(*FinalName)) != nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Replacement name '%s' is already used."), *FinalName),
+			TEXT("Pass a unique widget name, or omit it to keep the old name."));
+	}
+
+	FString TemporaryName;
+	UWidget* NewWidget = ConstructNamedWidget(
+		Tree,
+		ReplacementClass,
+		FString(),
+		FString::Printf(TEXT("%s_Replacement"), *OldName),
+		TemporaryName,
+		Error);
+	if (NewWidget == nullptr) return Error;
+
+	UPanelWidget* NewPanel = Cast<UPanelWidget>(NewWidget);
+	if (NewPanel == nullptr)
+	{
+		Tree->RemoveWidget(NewWidget);
+		RetireWidget(NewWidget);
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Replacement widget is not a panel."));
+	}
+
+	bool bPlaced = false;
+	if (NamedSlotHost.GetObject() != nullptr)
+	{
+		bPlaced = FWidgetBlueprintEditorUtils::ReplaceNamedSlotHostContent(Widget, NamedSlotHost, NewWidget);
+	}
+	else if (Parent != nullptr)
+	{
+		bPlaced = Parent->ReplaceChildAt(ChildIndex, NewWidget);
+	}
+	else
+	{
+		Tree->RootWidget = NewWidget;
+		bPlaced = true;
+	}
+
+	if (!bPlaced)
+	{
+		Tree->RemoveWidget(NewWidget);
+		RetireWidget(NewWidget);
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::EditorRefused,
+			TEXT("Could not place the replacement widget in the old widget's slot."));
+	}
+
+	// Panels keep their children: move them from the old panel to the new panel.
+	if (UPanelWidget* OldPanel = Cast<UPanelWidget>(Widget))
+	{
+		while (OldPanel->GetChildrenCount() > 0)
+		{
+			UWidget* Child = OldPanel->GetChildAt(0);
+			if (Child == nullptr || NewPanel->AddChild(Child) == nullptr)
+			{
+				return UMGEditorFailure(
+					EEditorAutomationResultCode::EditorRefused,
+					FString::Printf(TEXT("Could not move child widgets into replacement class '%s'."), *ReplacementClass->GetPathName()),
+					TEXT("The old panel's children were not all transferred; inspect the tree before saving."));
+			}
+		}
+	}
+
+	// The new widget keeps the old name, so graph-independent references in the
+	// widget tree remain readable after the replacement.
+	RetireWidget(Widget);
+	if (!NewWidget->Rename(*FinalName, Tree, REN_DoNotDirty | REN_DontCreateRedirectors))
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::EditorRefused,
+			FString::Printf(TEXT("Could not rename replacement widget to '%s'."), *FinalName),
+			TEXT("The replacement exists under its temporary name; rename it manually in the designer."));
+	}
+
+	Tree->Modify();
+	Blueprint->Modify();
+	if (FinalName != OldName)
+	{
+		NotifyWidgetVariableRenamed(Blueprint, FName(*OldName), FName(*FinalName));
+	}
+	else
+	{
+		// The replacement took the old name. Keep the existing GUID if it was
+		// already recorded; the hook is a no-op when the name is already mapped.
+		NotifyWidgetVariableAdded(Blueprint, FName(*FinalName));
+	}
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 	OutWidgetPath = NewWidget->GetPathName();
 	return FEditorAutomationResult::Success();
 }
@@ -385,7 +862,13 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::RemoveWidget(UWidget*
 			TEXT("Widget is invalid."),
 			TEXT("Pass a template widget object path from GetWidgetTree."));
 	}
-	Tree->RemoveWidget(Widget);
+	UWidgetBlueprint* Blueprint = Widget->GetTypedOuter<UWidgetBlueprint>();
+	const FName RemovedName = Widget->GetFName();
+	const bool bRemoved = Tree->RemoveWidget(Widget);
+	if (bRemoved && Blueprint != nullptr)
+	{
+		NotifyWidgetVariableRemoved(Blueprint, RemovedName);
+	}
 	MarkOwningBlueprintDirty(Tree->RootWidget);
 	return FEditorAutomationResult::Success();
 }
@@ -403,18 +886,26 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::RenameWidget(
 			TEXT("Widget is invalid."),
 			TEXT("Pass a template widget object path from GetWidgetTree."));
 	}
-	if (NewName.IsNone() || Tree->FindWidget(NewName) != nullptr)
+	if (NewName.IsNone()
+		|| Tree->FindWidget(NewName) != nullptr
+		|| FindWidgetTreeNamedObject(Tree, NewName) != nullptr)
 	{
 		return UMGEditorFailure(
 			EEditorAutomationResultCode::InvalidArgument,
 			FString::Printf(TEXT("Widget name '%s' is empty or already used."), *NewName.ToString()),
-			TEXT("Pass a unique widget name."));
+			TEXT("Pass a unique widget name (detached widgets under the same WidgetTree also reserve their names)."));
 	}
+	UWidgetBlueprint* Blueprint = Widget->GetTypedOuter<UWidgetBlueprint>();
+	const FName OldName = Widget->GetFName();
 	if (!Widget->Rename(*NewName.ToString(), Tree, REN_DoNotDirty | REN_DontCreateRedirectors))
 	{
 		return UMGEditorFailure(
 			EEditorAutomationResultCode::EditorRefused,
 			TEXT("Could not rename the widget."));
+	}
+	if (Blueprint != nullptr)
+	{
+		NotifyWidgetVariableRenamed(Blueprint, OldName, NewName);
 	}
 	MarkOwningBlueprintDirty(Widget);
 	OutWidgetPath = Widget->GetPathName();
@@ -485,6 +976,20 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::SetWidgetProperty(
 	if (!WriteResult.bSuccess)
 	{
 		return WriteResult;
+	}
+	if (PropertyPath.Equals(TEXT("bIsVariable"), ESearchCase::IgnoreCase))
+	{
+		if (UWidgetBlueprint* Blueprint = Widget->GetTypedOuter<UWidgetBlueprint>())
+		{
+			if (Widget->bIsVariable)
+			{
+				NotifyWidgetVariableAdded(Blueprint, Widget->GetFName());
+			}
+			else
+			{
+				NotifyWidgetVariableRemoved(Blueprint, Widget->GetFName());
+			}
+		}
 	}
 	MarkOwningBlueprintDirty(Widget);
 	return FEditorAutomationResult::Success();

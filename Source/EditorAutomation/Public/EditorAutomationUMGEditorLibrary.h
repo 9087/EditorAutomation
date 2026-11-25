@@ -80,6 +80,32 @@ public:
 		int32 ChildIndex,
 		FString& OutWidgetPath);
 
+	/**
+	 * Wrap a widget in a new panel widget.
+	 *
+	 * The wrapped widget is removed from its current slot (panel, root or named slot)
+	 * and becomes the only child of the new wrapper; the wrapper takes its place.
+	 * Only UPanelWidget subclasses are valid wrappers.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult WrapWidget(
+		UWidget* Widget,
+		const FString& WrapperClassPath,
+		FName WidgetName,
+		FString& OutWidgetPath);
+
+	/**
+	 * Replace a widget with a new multi-child panel, preserving its slot and moving
+	 * its existing panel children into the replacement. Rejects widgets referenced by
+	 * the Blueprint graph or animation bindings.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult ReplaceWidget(
+		UWidget* Widget,
+		const FString& ReplacementClassPath,
+		FName WidgetName,
+		FString& OutWidgetPath);
+
 	/** Remove a widget. */
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
 	static FEditorAutomationResult RemoveWidget(UWidget* Widget);
