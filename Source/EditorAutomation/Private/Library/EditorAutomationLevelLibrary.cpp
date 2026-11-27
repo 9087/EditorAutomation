@@ -18,6 +18,19 @@ namespace
 	{
 		return GEditor != nullptr ? GEditor->GetEditorWorldContext().World() : nullptr;
 	}
+
+	/** Switching/creating levels during PIE can duplicate the level script actor. */
+	FEditorAutomationResult EnsureLevelSwitchAllowed()
+	{
+		if (GEditor != nullptr && GEditor->IsPlaySessionInProgress())
+		{
+			return FEditorAutomationResult::Failure(
+				EEditorAutomationResultCode::NotReady,
+				TEXT("A Play-In-Editor session is running."),
+				TEXT("Call StopPIE before opening or creating a Level; switching levels during PIE can duplicate the LevelScriptActor."));
+		}
+		return FEditorAutomationResult::Success();
+	}
 }
 
 FEditorAutomationResult UEditorAutomationLevelLibrary::CreateLevel(
@@ -40,6 +53,9 @@ FEditorAutomationResult UEditorAutomationLevelLibrary::CreateLevel(
 			TEXT("LevelPath is required."),
 			TEXT("Pass a package path, e.g. /Game/Maps/L_NewMap."));
 	}
+
+	const FEditorAutomationResult PIEState = EnsureLevelSwitchAllowed();
+	if (!PIEState.bSuccess) return PIEState;
 
 	FEditorAutomationLevelInfo LevelInfo;
 	const FEditorAutomationResult InfoResult = GetCurrentLevelInfo(LevelInfo);
@@ -81,6 +97,10 @@ FEditorAutomationResult UEditorAutomationLevelLibrary::OpenLevel(const FString& 
 			TEXT("LevelPath is required."),
 			TEXT("Pass a package path, e.g. /Game/Maps/L_MyMap."));
 	}
+
+	const FEditorAutomationResult PIEState = EnsureLevelSwitchAllowed();
+	if (!PIEState.bSuccess) return PIEState;
+
 	if (!Levels->LoadLevel(LevelPath))
 	{
 		return FEditorAutomationResult::Failure(
@@ -152,13 +172,11 @@ FEditorAutomationResult UEditorAutomationLevelLibrary::GetLevelScriptBlueprint(U
 			TEXT("No editor world is available."),
 			TEXT("Wait for the editor to finish loading and retry."));
 	}
-	OutBlueprint = World->PersistentLevel->GetLevelScriptBlueprint(false);
-	if (OutBlueprint == nullptr)
-	{
-		return FEditorAutomationResult::Failure(
-			EEditorAutomationResultCode::NotFound,
-			TEXT("The current Level has no Level Script Blueprint."),
-			TEXT("Open the Level Blueprint in the editor once, or create it via the editor UI."));
-	}
+	// bDontCreate=true: a getter must not create a LevelScriptBlueprint (and
+	// therefore a LevelScriptActor) as a side effect. Creating one here while a
+	// level script actor already exists is a known way to get the duplicate
+	// LevelScriptActor warning.
+	OutBlueprint = World->PersistentLevel->GetLevelScriptBlueprint(true);
+	// A missing level script is data, not an error; the caller sees a null pointer.
 	return FEditorAutomationResult::Success();
 }

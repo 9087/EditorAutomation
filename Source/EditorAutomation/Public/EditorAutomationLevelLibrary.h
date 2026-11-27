@@ -51,7 +51,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationLevel")
 	static FEditorAutomationResult IsCurrentLevelDirty(bool& OutDirty);
 
-	/** The current Level's Level Script Blueprint, when it has one. */
+	/** The current Level's Level Script Blueprint, when it has one; never creates one. */
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationLevel")
 	static FEditorAutomationResult GetLevelScriptBlueprint(ULevelScriptBlueprint*& OutBlueprint);
 };
