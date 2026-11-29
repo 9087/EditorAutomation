@@ -19,6 +19,17 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "WidgetBlueprintEditor.h"
 #include "WidgetBlueprintEditorUtils.h"
+#include "Animation/WidgetAnimation.h"
+#include "Animation/MovieSceneWidgetMaterialTrack.h"
+#include "Animation/WidgetMaterialTrackUtilities.h"
+#include "Sections/MovieSceneParameterSection.h"
+#include "Curves/RichCurve.h"
+#include "MovieScene.h"
+#include "Sections/MovieSceneDoubleSection.h"
+#include "Sections/MovieSceneFloatSection.h"
+#include "Tracks/MovieSceneDoubleTrack.h"
+#include "Tracks/MovieSceneFloatTrack.h"
+#include "Tracks/MovieScenePropertyTrack.h"
 #include "BlueprintModes/WidgetBlueprintApplicationModes.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Editor.h"
@@ -263,6 +274,47 @@ namespace
 		if constexpr (THasWidgetVariableRenamed<TBlueprint>::value)
 		{
 			Blueprint->OnVariableRenamed(OldName, NewName);
+		}
+	}
+
+	/** Keep animation bindings pointing at a renamed widget. */
+	void RetargetAnimationBindings(UWidgetBlueprint* Blueprint, const FName& OldName, const FName& NewName)
+	{
+		if (Blueprint == nullptr || OldName == NewName) return;
+		for (UWidgetAnimation* Animation : Blueprint->Animations)
+		{
+			if (Animation == nullptr) continue;
+			bool bChanged = false;
+			for (FWidgetAnimationBinding& Binding : Animation->AnimationBindings)
+			{
+				if (Binding.WidgetName == OldName)
+				{
+					Binding.WidgetName = NewName;
+					bChanged = true;
+				}
+				if (Binding.SlotWidgetName == OldName)
+				{
+					Binding.SlotWidgetName = NewName;
+					bChanged = true;
+				}
+			}
+			if (bChanged) Animation->Modify();
+		}
+	}
+
+	/** Drop animation bindings that referenced a removed widget. */
+	void RemoveAnimationBindings(UWidgetBlueprint* Blueprint, const FName& RemovedName)
+	{
+		if (Blueprint == nullptr) return;
+		for (UWidgetAnimation* Animation : Blueprint->Animations)
+		{
+			if (Animation == nullptr) continue;
+			const int32 Removed = Animation->AnimationBindings.RemoveAll(
+				[&RemovedName](const FWidgetAnimationBinding& Binding)
+				{
+					return Binding.WidgetName == RemovedName || Binding.SlotWidgetName == RemovedName;
+				});
+			if (Removed > 0) Animation->Modify();
 		}
 	}
 
@@ -840,6 +892,7 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::ReplaceWidget(
 	if (FinalName != OldName)
 	{
 		NotifyWidgetVariableRenamed(Blueprint, FName(*OldName), FName(*FinalName));
+		RetargetAnimationBindings(Blueprint, FName(*OldName), FName(*FinalName));
 	}
 	else
 	{
@@ -868,6 +921,7 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::RemoveWidget(UWidget*
 	if (bRemoved && Blueprint != nullptr)
 	{
 		NotifyWidgetVariableRemoved(Blueprint, RemovedName);
+		RemoveAnimationBindings(Blueprint, RemovedName);
 	}
 	MarkOwningBlueprintDirty(Tree->RootWidget);
 	return FEditorAutomationResult::Success();
@@ -906,6 +960,7 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::RenameWidget(
 	if (Blueprint != nullptr)
 	{
 		NotifyWidgetVariableRenamed(Blueprint, OldName, NewName);
+		RetargetAnimationBindings(Blueprint, OldName, NewName);
 	}
 	MarkOwningBlueprintDirty(Widget);
 	OutWidgetPath = Widget->GetPathName();
@@ -1153,5 +1208,620 @@ FEditorAutomationResult UEditorAutomationUMGEditorLibrary::GetWidgetTextActiveSt
 		State.bIsVisible = TextBlock->IsVisible();
 		OutStates.Add(MoveTemp(State));
 	}
+	return FEditorAutomationResult::Success();
+}
+
+namespace
+{
+	UWidgetBlueprint* WidgetBlueprintOfAnimation(UWidgetAnimation* Animation)
+	{
+		return Animation != nullptr ? Animation->GetTypedOuter<UWidgetBlueprint>() : nullptr;
+	}
+
+	/** The existing possessable binding for this widget, or a new one added to the animation. */
+	FGuid FindOrAddAnimationBinding(
+		UWidgetAnimation* Animation,
+		UWidget* Widget,
+		UWidgetBlueprint* Blueprint,
+		FEditorAutomationResult& OutError)
+	{
+		if (Widget == nullptr || Blueprint == nullptr || Blueprint->WidgetTree == nullptr)
+		{
+			OutError = UMGEditorFailure(TEXT("Widget or WidgetBlueprint is invalid."));
+			return FGuid();
+		}
+		const bool bIsRoot = Blueprint->WidgetTree->RootWidget == Widget;
+		for (const FWidgetAnimationBinding& Binding : Animation->AnimationBindings)
+		{
+			if (Binding.WidgetName == Widget->GetFName())
+			{
+				return Binding.AnimationGuid;
+			}
+		}
+
+		UMovieScene* MovieScene = Animation->MovieScene;
+		if (MovieScene == nullptr || MovieScene->IsReadOnly())
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::NotReady,
+				TEXT("Animation has no editable MovieScene."));
+			return FGuid();
+		}
+		const FGuid BindingGuid = MovieScene->AddPossessable(Widget->GetName(), Widget->GetClass());
+		if (!BindingGuid.IsValid())
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::EditorRefused,
+				TEXT("Could not add a possessable binding for the widget."));
+			return FGuid();
+		}
+
+		FWidgetAnimationBinding NewBinding;
+		NewBinding.AnimationGuid = BindingGuid;
+		NewBinding.WidgetName = Widget->GetFName();
+		NewBinding.bIsRootWidget = bIsRoot;
+		Animation->AnimationBindings.Add(NewBinding);
+		return BindingGuid;
+	}
+
+	/** Resolve the widget property and make sure it is a float/double track property. */
+	bool IsAnimatableScalarProperty(
+		UWidget* Widget,
+		const FName PropertyName,
+		bool& bOutIsFloat,
+		FEditorAutomationResult& OutError)
+	{
+		if (Widget == nullptr || PropertyName.IsNone())
+		{
+			OutError = UMGEditorFailure(TEXT("Widget and PropertyName are required."));
+			return false;
+		}
+		const FProperty* Property = Widget->GetClass()->FindPropertyByName(PropertyName);
+		if (Property == nullptr)
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::NotFound,
+				FString::Printf(TEXT("Property '%s' was not found on '%s'."), *PropertyName.ToString(), *Widget->GetClass()->GetName()),
+				TEXT("Use a scalar widget property such as RenderOpacity."));
+			return false;
+		}
+		if (Property->IsA<FFloatProperty>())
+		{
+			bOutIsFloat = true;
+			return true;
+		}
+		if (Property->IsA<FDoubleProperty>())
+		{
+			bOutIsFloat = false;
+			return true;
+		}
+		OutError = UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Property '%s' is not a float or double property."), *PropertyName.ToString()),
+			TEXT("This tool currently supports scalar animation tracks; struct/transform tracks need a dedicated tool."));
+		return false;
+	}
+
+	UMovieScenePropertyTrack* FindAnimationPropertyTrack(
+		UMovieScene* MovieScene,
+		const FGuid& BindingGuid,
+		const FName PropertyName,
+		const FName PropertyPath)
+	{
+		if (MovieScene == nullptr) return nullptr;
+		for (const FMovieSceneBinding& Binding : MovieScene->GetBindings())
+		{
+			if (Binding.GetObjectGuid() != BindingGuid) continue;
+			for (UMovieSceneTrack* Track : Binding.GetTracks())
+			{
+				UMovieScenePropertyTrack* PropertyTrack = Cast<UMovieScenePropertyTrack>(Track);
+				if (PropertyTrack != nullptr
+					&& PropertyTrack->GetPropertyName() == PropertyName
+					&& PropertyTrack->GetPropertyPath() == PropertyPath)
+				{
+					return PropertyTrack;
+				}
+			}
+		}
+		return nullptr;
+	}
+
+	/** Add the scalar property track (and its initial section) when it is missing. */
+	UMovieScenePropertyTrack* EnsureAnimationPropertyTrack(
+		UWidgetAnimation* Animation,
+		UWidget* Widget,
+		const FName PropertyName,
+		const FString& PropertyPath,
+		FEditorAutomationResult& OutError)
+	{
+		UWidgetBlueprint* Blueprint = WidgetBlueprintOfAnimation(Animation);
+		if (Blueprint == nullptr || Animation->MovieScene == nullptr)
+		{
+			OutError = UMGEditorFailure(TEXT("Animation or owning WidgetBlueprint is invalid."));
+			return nullptr;
+		}
+
+		bool bIsFloat = false;
+		if (!IsAnimatableScalarProperty(Widget, PropertyName, bIsFloat, OutError))
+		{
+			return nullptr;
+		}
+		const FName PathName = PropertyPath.IsEmpty() ? PropertyName : FName(*PropertyPath);
+		const FGuid BindingGuid = FindOrAddAnimationBinding(Animation, Widget, Blueprint, OutError);
+		if (!BindingGuid.IsValid()) return nullptr;
+
+		UMovieScene* MovieScene = Animation->MovieScene;
+		UMovieScenePropertyTrack* Track = FindAnimationPropertyTrack(MovieScene, BindingGuid, PropertyName, PathName);
+		if (Track == nullptr)
+		{
+			Track = bIsFloat
+				? Cast<UMovieScenePropertyTrack>(MovieScene->AddTrack(UMovieSceneFloatTrack::StaticClass(), BindingGuid))
+				: Cast<UMovieScenePropertyTrack>(MovieScene->AddTrack(UMovieSceneDoubleTrack::StaticClass(), BindingGuid));
+			if (Track == nullptr)
+			{
+				OutError = UMGEditorFailure(
+					EEditorAutomationResultCode::EditorRefused,
+					TEXT("Could not add the property track."));
+				return nullptr;
+			}
+			Track->SetPropertyNameAndPath(PropertyName, PathName.ToString());
+			Track->Modify();
+		}
+
+		if (Track->GetAllSections().Num() == 0)
+		{
+			UMovieSceneSection* Section = Track->CreateNewSection();
+			if (Section == nullptr)
+			{
+				OutError = UMGEditorFailure(TEXT("Could not create the animation section."));
+				return nullptr;
+			}
+			Section->SetRange(MovieScene->GetPlaybackRange());
+			Section->Modify();
+			Track->AddSection(*Section);
+		}
+		return Track;
+	}
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::GetWidgetAnimations(
+	const FString& WidgetBlueprintPath,
+	TArray<FEditorAutomationWidgetAnimationInfo>& OutAnimations)
+{
+	UWidgetBlueprint* Blueprint = LoadWidgetBlueprint(WidgetBlueprintPath);
+	if (Blueprint == nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::NotFound,
+			FString::Printf(TEXT("WidgetBlueprint '%s' could not be loaded."), *WidgetBlueprintPath),
+			TEXT("Pass a WidgetBlueprint asset path (/Game/Dir/WBP) or object path (/Game/Dir/WBP.WBP)."));
+	}
+
+	for (UWidgetAnimation* Animation : Blueprint->Animations)
+	{
+		if (Animation == nullptr) continue;
+		FEditorAutomationWidgetAnimationInfo Info;
+		Info.AnimationPath = Animation->GetPathName();
+		Info.Name = Animation->GetName();
+		Info.DisplayLabel = Animation->GetDisplayLabel();
+		Info.StartTime = Animation->GetStartTime();
+		Info.EndTime = Animation->GetEndTime();
+		Info.BindingCount = Animation->AnimationBindings.Num();
+		if (Animation->MovieScene != nullptr)
+		{
+			for (const FMovieSceneBinding& Binding : Animation->MovieScene->GetBindings())
+			{
+				Info.TrackCount += Binding.GetTracks().Num();
+			}
+		}
+		OutAnimations.Add(MoveTemp(Info));
+	}
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::CreateWidgetAnimation(
+	const FString& WidgetBlueprintPath,
+	const FName AnimationName,
+	const float StartTime,
+	const float EndTime,
+	FString& OutAnimationPath)
+{
+	UWidgetBlueprint* Blueprint = LoadWidgetBlueprint(WidgetBlueprintPath);
+	if (Blueprint == nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::NotFound,
+			FString::Printf(TEXT("WidgetBlueprint '%s' could not be loaded."), *WidgetBlueprintPath),
+			TEXT("Pass a WidgetBlueprint asset path (/Game/Dir/WBP)."));
+	}
+	if (AnimationName.IsNone())
+	{
+		return UMGEditorFailure(TEXT("AnimationName is required."));
+	}
+	if (EndTime <= StartTime)
+	{
+		return UMGEditorFailure(TEXT("EndTime must be greater than StartTime."));
+	}
+	if (FindObject<UObject>(Blueprint, *AnimationName.ToString()) != nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Animation name '%s' is already used in this WidgetBlueprint."), *AnimationName.ToString()),
+			TEXT("Pass a unique animation name."));
+	}
+	for (const UWidgetAnimation* Existing : Blueprint->Animations)
+	{
+		if (Existing != nullptr && Existing->GetFName() == AnimationName)
+		{
+			return UMGEditorFailure(
+				EEditorAutomationResultCode::InvalidArgument,
+				FString::Printf(TEXT("Animation '%s' already exists."), *AnimationName.ToString()));
+		}
+	}
+
+	UWidgetAnimation* Animation = NewObject<UWidgetAnimation>(Blueprint, AnimationName, RF_Transactional);
+	if (Animation == nullptr)
+	{
+		return UMGEditorFailure(TEXT("Could not create the WidgetAnimation."));
+	}
+	Animation->SetDisplayLabel(AnimationName.ToString());
+	Animation->MovieScene = NewObject<UMovieScene>(Animation, AnimationName, RF_Transactional);
+	if (Animation->MovieScene == nullptr)
+	{
+		return UMGEditorFailure(TEXT("Could not create the animation MovieScene."));
+	}
+
+	Animation->MovieScene->SetDisplayRate(FFrameRate(20, 1));
+	const FFrameRate TickResolution = Animation->MovieScene->GetTickResolution();
+	const FFrameTime InFrame = StartTime * TickResolution;
+	const FFrameTime OutFrame = EndTime * TickResolution;
+	Animation->MovieScene->SetPlaybackRange(TRange<FFrameNumber>(InFrame.FrameNumber, OutFrame.FrameNumber + 1));
+	Animation->MovieScene->GetEditorData().WorkStart = StartTime;
+	Animation->MovieScene->GetEditorData().WorkEnd = EndTime;
+	Animation->Modify();
+
+	Blueprint->Animations.Add(Animation);
+	NotifyWidgetVariableAdded(Blueprint, AnimationName);
+	Blueprint->Modify();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	OutAnimationPath = Animation->GetPathName();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::DeleteWidgetAnimation(UWidgetAnimation* Animation)
+{
+	UWidgetBlueprint* Blueprint = WidgetBlueprintOfAnimation(Animation);
+	if (Blueprint == nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Animation is invalid or not owned by a WidgetBlueprint."),
+			TEXT("Pass a UWidgetAnimation object path from GetWidgetAnimations."));
+	}
+
+	const FName AnimationName = Animation->GetFName();
+	NotifyWidgetVariableRemoved(Blueprint, AnimationName);
+	Blueprint->Animations.RemoveAll([Animation](const TObjectPtr<UWidgetAnimation>& Candidate)
+	{
+		return Candidate == Animation;
+	});
+	Animation->Rename(nullptr, GetTransientPackage(), REN_DoNotDirty | REN_DontCreateRedirectors);
+	Blueprint->Modify();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddWidgetAnimationTrack(
+	UWidgetAnimation* Animation,
+	UWidget* Widget,
+	const FName PropertyName,
+	const FString& PropertyPath)
+{
+	UWidgetBlueprint* Blueprint = WidgetBlueprintOfAnimation(Animation);
+	if (Blueprint == nullptr || Widget == nullptr || Widget->GetTypedOuter<UWidgetBlueprint>() != Blueprint)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Animation and Widget must belong to the same WidgetBlueprint."));
+	}
+
+	FEditorAutomationResult Error;
+	UMovieScenePropertyTrack* Track = EnsureAnimationPropertyTrack(Animation, Widget, PropertyName, PropertyPath, Error);
+	if (Track == nullptr) return Error;
+
+	Animation->MovieScene->Modify();
+	Animation->Modify();
+	Blueprint->Modify();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddWidgetAnimationKeyframe(
+	UWidgetAnimation* Animation,
+	UWidget* Widget,
+	const FName PropertyName,
+	const FString& PropertyPath,
+	const float TimeSeconds,
+	const float Value,
+	const bool bLinear)
+{
+	UWidgetBlueprint* Blueprint = WidgetBlueprintOfAnimation(Animation);
+	if (Blueprint == nullptr || Widget == nullptr || Widget->GetTypedOuter<UWidgetBlueprint>() != Blueprint)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Animation and Widget must belong to the same WidgetBlueprint."));
+	}
+	if (Animation->MovieScene == nullptr)
+	{
+		return UMGEditorFailure(TEXT("Animation has no MovieScene."));
+	}
+	if (TimeSeconds < Animation->GetStartTime() || TimeSeconds > Animation->GetEndTime())
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Key time %.3f is outside the animation range [%.3f, %.3f]."),
+				TimeSeconds, Animation->GetStartTime(), Animation->GetEndTime()),
+			TEXT("Create a key inside the animation playback range."));
+	}
+
+	FEditorAutomationResult Error;
+	UMovieScenePropertyTrack* Track = EnsureAnimationPropertyTrack(Animation, Widget, PropertyName, PropertyPath, Error);
+	if (Track == nullptr) return Error;
+	if (Track->GetAllSections().Num() == 0)
+	{
+		return UMGEditorFailure(TEXT("Animation track has no section."));
+	}
+
+	const FFrameRate TickResolution = Animation->MovieScene->GetTickResolution();
+	const FFrameNumber Frame = (TimeSeconds * TickResolution).RoundToFrame();
+	UMovieSceneSection* Section = Track->GetAllSections()[0];
+	bool bAdded = false;
+	if (UMovieSceneFloatSection* FloatSection = Cast<UMovieSceneFloatSection>(Section))
+	{
+		FMovieSceneFloatChannel& Channel = FloatSection->GetChannel();
+		bAdded = bLinear
+			? Channel.AddLinearKey(Frame, Value) != INDEX_NONE
+			: Channel.AddCubicKey(Frame, Value) != INDEX_NONE;
+	}
+	else if (UMovieSceneDoubleSection* DoubleSection = Cast<UMovieSceneDoubleSection>(Section))
+	{
+		FMovieSceneDoubleChannel& Channel = DoubleSection->GetChannel();
+		bAdded = bLinear
+			? Channel.AddLinearKey(Frame, static_cast<double>(Value)) != INDEX_NONE
+			: Channel.AddCubicKey(Frame, static_cast<double>(Value)) != INDEX_NONE;
+	}
+	if (!bAdded)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::EditorRefused,
+			TEXT("The property track did not accept the keyframe."));
+	}
+
+	Section->Modify();
+	Track->Modify();
+	Animation->MovieScene->Modify();
+	Animation->Modify();
+	Blueprint->Modify();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::GetWidgetAnimationTracks(
+	UWidgetAnimation* Animation,
+	TArray<FEditorAutomationWidgetAnimationTrackInfo>& OutTracks)
+{
+	if (Animation == nullptr || Animation->MovieScene == nullptr)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Animation is invalid or has no MovieScene."),
+			TEXT("Pass a UWidgetAnimation object path from GetWidgetAnimations."));
+	}
+
+	for (const FMovieSceneBinding& Binding : Animation->MovieScene->GetBindings())
+	{
+		FString WidgetName;
+		for (const FWidgetAnimationBinding& AnimationBinding : Animation->AnimationBindings)
+		{
+			if (AnimationBinding.AnimationGuid == Binding.GetObjectGuid())
+			{
+				WidgetName = AnimationBinding.WidgetName.ToString();
+				break;
+			}
+		}
+
+		for (UMovieSceneTrack* Track : Binding.GetTracks())
+		{
+			if (Track == nullptr) continue;
+			FEditorAutomationWidgetAnimationTrackInfo Info;
+			Info.AnimationPath = Animation->GetPathName();
+			Info.BindingGuid = Binding.GetObjectGuid().ToString();
+			Info.WidgetName = WidgetName;
+			if (const UMovieScenePropertyTrack* PropertyTrack = Cast<UMovieScenePropertyTrack>(Track))
+			{
+				Info.PropertyName = PropertyTrack->GetPropertyName().ToString();
+				Info.PropertyPath = PropertyTrack->GetPropertyPath().ToString();
+			}
+			Info.SectionCount = Track->GetAllSections().Num();
+			for (UMovieSceneSection* Section : Track->GetAllSections())
+			{
+				if (UMovieSceneFloatSection* FloatSection = Cast<UMovieSceneFloatSection>(Section))
+				{
+					Info.KeyCount += FloatSection->GetChannel().GetData().GetTimes().Num();
+				}
+				else if (UMovieSceneDoubleSection* DoubleSection = Cast<UMovieSceneDoubleSection>(Section))
+				{
+					Info.KeyCount += DoubleSection->GetChannel().GetData().GetTimes().Num();
+				}
+			}
+			OutTracks.Add(MoveTemp(Info));
+		}
+	}
+	return FEditorAutomationResult::Success();
+}
+
+namespace
+{
+	bool GetFirstWidgetMaterialBrushPath(UWidget* Widget, TArray<FName>& OutPath)
+	{
+		if (Widget == nullptr) return false;
+		TArray<FWidgetMaterialPropertyPath> Paths;
+		WidgetMaterialTrackUtilities::GetMaterialBrushPropertyPaths(Widget, Paths);
+		for (const FWidgetMaterialPropertyPath& Path : Paths)
+		{
+			TArray<FName> Names;
+			for (FProperty* Property : Path.PropertyPath)
+			{
+				if (Property != nullptr) Names.Add(Property->GetFName());
+			}
+			if (Names.Num() == 0) continue;
+			if (WidgetMaterialTrackUtilities::GetMaterialHandle(Widget, Names).IsValid())
+			{
+				OutPath = MoveTemp(Names);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	UMovieSceneWidgetMaterialTrack* EnsureWidgetMaterialTrack(
+		UWidgetAnimation* Animation,
+		UWidget* Widget,
+		FName ParameterName,
+		FEditorAutomationResult& OutError)
+	{
+		UWidgetBlueprint* Blueprint = WidgetBlueprintOfAnimation(Animation);
+		if (Blueprint == nullptr || Animation->MovieScene == nullptr || Widget == nullptr)
+		{
+			OutError = UMGEditorFailure(TEXT("Animation, MovieScene or Widget is invalid."));
+			return nullptr;
+		}
+		if (ParameterName.IsNone())
+		{
+			OutError = UMGEditorFailure(TEXT("ParameterName is required."));
+			return nullptr;
+		}
+
+		TArray<FName> BrushPath;
+		if (!GetFirstWidgetMaterialBrushPath(Widget, BrushPath))
+		{
+			OutError = UMGEditorFailure(
+				EEditorAutomationResultCode::InvalidArgument,
+				FString::Printf(TEXT("Widget '%s' has no material brush to animate."), *Widget->GetName()),
+				TEXT("Use an Image/Button/Border whose brush has a material assigned."));
+			return nullptr;
+		}
+
+		const FGuid BindingGuid = FindOrAddAnimationBinding(Animation, Widget, Blueprint, OutError);
+		if (!BindingGuid.IsValid()) return nullptr;
+		UMovieScene* MovieScene = Animation->MovieScene;
+		UMovieSceneWidgetMaterialTrack* Track = nullptr;
+		for (const FMovieSceneBinding& Binding : MovieScene->GetBindings())
+		{
+			if (Binding.GetObjectGuid() != BindingGuid) continue;
+			for (UMovieSceneTrack* Candidate : Binding.GetTracks())
+			{
+				UMovieSceneWidgetMaterialTrack* MaterialTrack = Cast<UMovieSceneWidgetMaterialTrack>(Candidate);
+				if (MaterialTrack != nullptr && MaterialTrack->GetBrushPropertyNamePath() == BrushPath)
+				{
+					Track = MaterialTrack;
+					break;
+				}
+			}
+			if (Track != nullptr) break;
+		}
+		if (Track == nullptr)
+		{
+			Track = MovieScene->AddTrack<UMovieSceneWidgetMaterialTrack>(BindingGuid);
+			if (Track == nullptr)
+			{
+				OutError = UMGEditorFailure(TEXT("Could not add the widget material track."));
+				return nullptr;
+			}
+			Track->SetBrushPropertyNamePath(BrushPath);
+		}
+		if (Track->GetAllSections().Num() == 0)
+		{
+			UMovieSceneParameterSection* Section = Cast<UMovieSceneParameterSection>(Track->CreateNewSection());
+			if (Section == nullptr)
+			{
+				OutError = UMGEditorFailure(TEXT("Could not create the material parameter section."));
+				return nullptr;
+			}
+			Section->SetRange(MovieScene->GetPlaybackRange());
+			Track->AddSection(*Section);
+		}
+		Track->Modify();
+		return Track;
+	}
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddWidgetAnimationMaterialTrack(
+	UWidgetAnimation* Animation,
+	UWidget* Widget,
+	const FName ParameterName)
+{
+	UWidgetBlueprint* Blueprint = WidgetBlueprintOfAnimation(Animation);
+	if (Blueprint == nullptr || Widget == nullptr || Widget->GetTypedOuter<UWidgetBlueprint>() != Blueprint)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Animation and Widget must belong to the same WidgetBlueprint."));
+	}
+	FEditorAutomationResult Error;
+	if (EnsureWidgetMaterialTrack(Animation, Widget, ParameterName, Error) == nullptr) return Error;
+	Animation->MovieScene->Modify();
+	Animation->Modify();
+	Blueprint->Modify();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationUMGEditorLibrary::AddWidgetAnimationMaterialKeyframe(
+	UWidgetAnimation* Animation,
+	UWidget* Widget,
+	const FName ParameterName,
+	const float TimeSeconds,
+	const float Value)
+{
+	UWidgetBlueprint* Blueprint = WidgetBlueprintOfAnimation(Animation);
+	if (Blueprint == nullptr || Widget == nullptr || Widget->GetTypedOuter<UWidgetBlueprint>() != Blueprint)
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("Animation and Widget must belong to the same WidgetBlueprint."));
+	}
+	if (Animation->MovieScene == nullptr)
+	{
+		return UMGEditorFailure(TEXT("Animation has no MovieScene."));
+	}
+	if (TimeSeconds < Animation->GetStartTime() || TimeSeconds > Animation->GetEndTime())
+	{
+		return UMGEditorFailure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Key time %.3f is outside the animation range [%.3f, %.3f]."),
+				TimeSeconds, Animation->GetStartTime(), Animation->GetEndTime()));
+	}
+	FEditorAutomationResult Error;
+	UMovieSceneWidgetMaterialTrack* Track = EnsureWidgetMaterialTrack(Animation, Widget, ParameterName, Error);
+	if (Track == nullptr) return Error;
+	if (Track->GetAllSections().Num() == 0)
+	{
+		return UMGEditorFailure(TEXT("Material track has no section."));
+	}
+	UMovieSceneParameterSection* Section = Cast<UMovieSceneParameterSection>(Track->GetAllSections()[0]);
+	if (Section == nullptr)
+	{
+		return UMGEditorFailure(TEXT("Material track section has the wrong type."));
+	}
+	const FFrameNumber Frame = (TimeSeconds * Animation->MovieScene->GetTickResolution()).RoundToFrame();
+	Section->AddScalarParameterKey(ParameterName, Frame, Value);
+	Section->Modify();
+	Track->Modify();
+	Animation->MovieScene->Modify();
+	Animation->Modify();
+	Blueprint->Modify();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 	return FEditorAutomationResult::Success();
 }

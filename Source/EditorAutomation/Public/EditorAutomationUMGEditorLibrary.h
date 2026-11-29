@@ -12,6 +12,51 @@ class UWidget;
 class UPanelSlot;
 class UWidgetBlueprint;
 class UWidgetTree;
+class UWidgetAnimation;
+
+/** One animation authored in a Widget Blueprint. */
+USTRUCT(BlueprintType)
+struct FEditorAutomationWidgetAnimationInfo
+{
+	GENERATED_BODY()
+
+	/** Object path of the UWidgetAnimation. */
+	UPROPERTY(BlueprintReadOnly) FString AnimationPath;
+	/** Object name of the animation. */
+	UPROPERTY(BlueprintReadOnly) FString Name;
+	/** Friendly name shown in the UMG animation list. */
+	UPROPERTY(BlueprintReadOnly) FString DisplayLabel;
+	/** Playback range start, in seconds. */
+	UPROPERTY(BlueprintReadOnly) float StartTime = 0.0f;
+	/** Playback range end, in seconds. */
+	UPROPERTY(BlueprintReadOnly) float EndTime = 0.0f;
+	/** Number of tracks across all object bindings. */
+	UPROPERTY(BlueprintReadOnly) int32 TrackCount = 0;
+	/** Number of bound widgets/slots. */
+	UPROPERTY(BlueprintReadOnly) int32 BindingCount = 0;
+};
+
+/** One authored track inside a Widget Blueprint animation. */
+USTRUCT(BlueprintType)
+struct FEditorAutomationWidgetAnimationTrackInfo
+{
+	GENERATED_BODY()
+
+	/** Object path of the UWidgetAnimation. */
+	UPROPERTY(BlueprintReadOnly) FString AnimationPath;
+	/** Guid of the possessed widget/slot binding. */
+	UPROPERTY(BlueprintReadOnly) FString BindingGuid;
+	/** Widget name recorded by FWidgetAnimationBinding. */
+	UPROPERTY(BlueprintReadOnly) FString WidgetName;
+	/** Property animated by the track (empty for non-property tracks). */
+	UPROPERTY(BlueprintReadOnly) FString PropertyName;
+	/** Property path animated by the track. */
+	UPROPERTY(BlueprintReadOnly) FString PropertyPath;
+	/** Number of sections in the track. */
+	UPROPERTY(BlueprintReadOnly) int32 SectionCount = 0;
+	/** Number of float/double keys across the track's sections. */
+	UPROPERTY(BlueprintReadOnly) int32 KeyCount = 0;
+};
 
 /** One text widget and its current visual state. */
 USTRUCT(BlueprintType)
@@ -148,4 +193,64 @@ public:
 	static FEditorAutomationResult GetWidgetTextActiveStates(
 		UWidget* Widget,
 		TArray<FEditorAutomationWidgetTextState>& OutStates);
+
+	/** List the animations authored by one Widget Blueprint. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult GetWidgetAnimations(
+		const FString& WidgetBlueprintPath,
+		TArray<FEditorAutomationWidgetAnimationInfo>& OutAnimations);
+
+	/** Create a Widget Blueprint animation with the default 20 fps display rate. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult CreateWidgetAnimation(
+		const FString& WidgetBlueprintPath,
+		FName AnimationName,
+		float StartTime,
+		float EndTime,
+		FString& OutAnimationPath);
+
+	/** Delete one Widget Blueprint animation. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult DeleteWidgetAnimation(UWidgetAnimation* Animation);
+
+	/** Add a float/double property track for one widget in an animation. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult AddWidgetAnimationTrack(
+		UWidgetAnimation* Animation,
+		UWidget* Widget,
+		FName PropertyName,
+		const FString& PropertyPath);
+
+	/** Add a float/double keyframe; creates the track first when it does not exist. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult AddWidgetAnimationKeyframe(
+		UWidgetAnimation* Animation,
+		UWidget* Widget,
+		FName PropertyName,
+		const FString& PropertyPath,
+		float TimeSeconds,
+		float Value,
+		bool bLinear);
+
+	/** List the tracks and key counts inside one animation. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult GetWidgetAnimationTracks(
+		UWidgetAnimation* Animation,
+		TArray<FEditorAutomationWidgetAnimationTrackInfo>& OutTracks);
+
+	/** Add a material parameter track for a widget brush, auto-detecting the first material brush path. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult AddWidgetAnimationMaterialTrack(
+		UWidgetAnimation* Animation,
+		UWidget* Widget,
+		FName ParameterName);
+
+	/** Add a material scalar parameter key; creates the material track first when missing. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationUMGEditor")
+	static FEditorAutomationResult AddWidgetAnimationMaterialKeyframe(
+		UWidgetAnimation* Animation,
+		UWidget* Widget,
+		FName ParameterName,
+		float TimeSeconds,
+		float Value);
 };
