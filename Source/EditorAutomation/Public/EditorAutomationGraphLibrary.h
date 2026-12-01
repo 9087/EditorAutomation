@@ -199,6 +199,43 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
 	static FEditorAutomationResult SetPinDefaultObject(UEdGraphNode* Node, const FString& PinName, const FString& ObjectPath);
 
+	/** Set one class-reference pin's default class (for Create Widget's WidgetType). */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
+	static FEditorAutomationResult SetPinDefaultClass(UEdGraphNode* Node, const FString& PinName, const FString& ClassPath);
+
+	/** Mark and fully compile the Blueprint that owns a graph (used for Level Blueprints after pin edits). */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
+	static FEditorAutomationResult CompileGraphBlueprint(UEdGraph* Graph);
+
+	/** Add an editable Blueprint function graph. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
+	static FEditorAutomationResult AddBlueprintFunctionGraph(
+		const FString& BlueprintPath,
+		const FString& GraphName,
+		FString& OutGraphPath);
+
+	/** Add an input parameter to a Blueprint function graph entry node. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
+	static FEditorAutomationResult AddFunctionParameter(
+		UEdGraph* Graph,
+		const FString& ParameterName,
+		const FString& TypeCategory,
+		FString& OutPinId);
+
+	/** Add a call to a function declared on the owning Blueprint (self call). */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
+	static FEditorAutomationResult AddSelfFunctionCallNode(
+		UEdGraph* Graph,
+		const FString& FunctionName,
+		FString& OutNodePath);
+
+	/** Add a Switch on Int node and optionally create the requested case pins. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
+	static FEditorAutomationResult AddSwitchIntNode(
+		UEdGraph* Graph,
+		const TArray<int32>& Cases,
+		FString& OutNodePath);
+
 	/** Remove one graph node. */
 	UFUNCTION(BlueprintCallable, Category = "EditorAutomationBlueprintGraph")
 	static FEditorAutomationResult RemoveGraphNode(UEdGraphNode* Node);

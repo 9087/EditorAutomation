@@ -17,13 +17,16 @@
 #include "K2Node_Composite.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_Event.h"
+#include "K2Node_FunctionEntry.h"
 #include "K2Node_IfThenElse.h"
 #include "K2Node_MacroInstance.h"
+#include "K2Node_SwitchInteger.h"
 #include "K2Node_Variable.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
 #include "ScopedTransaction.h"
 #include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -747,6 +750,53 @@ FEditorAutomationResult UEditorAutomationGraphLibrary::SetPinDefaultObject(
 	return FEditorAutomationResult::Success();
 }
 
+FEditorAutomationResult UEditorAutomationGraphLibrary::SetPinDefaultClass(
+	UEdGraphNode* Node,
+	const FString& PinName,
+	const FString& ClassPath)
+{
+	UEdGraphPin* Pin = FindPin(Node, PinName, EGPD_Input);
+	if (Pin == nullptr)
+	{
+		return GraphFailure(TEXT("Input pin was not found."));
+	}
+	UClass* Class = LoadClass<UObject>(nullptr, *ClassPath);
+	if (Class == nullptr)
+	{
+		Class = LoadObject<UClass>(nullptr, *ClassPath);
+	}
+	if (Class == nullptr)
+	{
+		return GraphFailure(TEXT("Default class was not found."));
+	}
+	Pin->DefaultObject = Class;
+	// A class-reference pin must carry the class through DefaultObject only.
+	// A stale DefaultValue string from an earlier SetPinDefaultValue call makes
+	// the Blueprint compiler reject the pin even when DefaultObject is correct.
+	Pin->DefaultValue.Reset();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationGraphLibrary::CompileGraphBlueprint(UEdGraph* Graph)
+{
+	if (Graph == nullptr)
+	{
+		return GraphFailure(TEXT("Graph is null."));
+	}
+	UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForGraph(Graph);
+	if (Blueprint == nullptr)
+	{
+		return GraphFailure(TEXT("No Blueprint owns this graph."));
+	}
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	if (Blueprint->Status == BS_Error)
+	{
+		return GraphFailure(TEXT("Blueprint compile failed; check the compiler log."));
+	}
+	return FEditorAutomationResult::Success();
+}
+
 FEditorAutomationResult UEditorAutomationGraphLibrary::RemoveGraphNode(UEdGraphNode* Node)
 {
 	if (Node == nullptr)
@@ -809,5 +859,125 @@ FEditorAutomationResult UEditorAutomationGraphLibrary::RemoveGraphNodesByClass(
 		FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 	}
 	OutRemovedCount = NodesToRemove.Num();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationGraphLibrary::AddBlueprintFunctionGraph(
+	const FString& BlueprintPath,
+	const FString& GraphName,
+	FString& OutGraphPath)
+{
+	UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, *BlueprintPath);
+	if (Blueprint == nullptr)
+	{
+		return GraphFailure(TEXT("Blueprint could not be loaded."));
+	}
+	if (GraphName.IsEmpty())
+	{
+		return GraphFailure(TEXT("GraphName is empty."));
+	}
+	UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(
+		Blueprint, FName(*GraphName), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+	if (Graph == nullptr)
+	{
+		return GraphFailure(TEXT("Could not create the function graph."));
+	}
+	FBlueprintEditorUtils::AddFunctionGraph<UFunction>(Blueprint, Graph, true, nullptr);
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	OutGraphPath = Graph->GetPathName();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationGraphLibrary::AddFunctionParameter(
+	UEdGraph* Graph,
+	const FString& ParameterName,
+	const FString& TypeCategory,
+	FString& OutPinId)
+{
+	if (Graph == nullptr || ParameterName.IsEmpty())
+	{
+		return GraphFailure(TEXT("Graph and ParameterName are required."));
+	}
+	UK2Node_FunctionEntry* Entry = nullptr;
+	for (UEdGraphNode* Node : Graph->Nodes)
+	{
+		Entry = Cast<UK2Node_FunctionEntry>(Node);
+		if (Entry != nullptr) break;
+	}
+	if (Entry == nullptr)
+	{
+		return GraphFailure(TEXT("Function entry node was not found."));
+	}
+	FEdGraphPinType PinType;
+	if (TypeCategory == TEXT("int")) PinType.PinCategory = UEdGraphSchema_K2::PC_Int;
+	else if (TypeCategory == TEXT("float") || TypeCategory == TEXT("double")) PinType.PinCategory = UEdGraphSchema_K2::PC_Real;
+	else if (TypeCategory == TEXT("bool")) PinType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
+	else if (TypeCategory == TEXT("string")) PinType.PinCategory = UEdGraphSchema_K2::PC_String;
+	else return GraphFailure(TEXT("Unsupported parameter type. Use int, float, double, bool or string."));
+	if (PinType.PinCategory == UEdGraphSchema_K2::PC_Real)
+	{
+		PinType.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+	}
+	UEdGraphPin* Pin = Entry->CreateUserDefinedPin(FName(*ParameterName), PinType, EGPD_Output);
+	if (Pin == nullptr)
+	{
+		return GraphFailure(TEXT("Could not add the function parameter."));
+	}
+	OutPinId = Pin->PinId.ToString();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationGraphLibrary::AddSelfFunctionCallNode(
+	UEdGraph* Graph,
+	const FString& FunctionName,
+	FString& OutNodePath)
+{
+	if (Graph == nullptr || FunctionName.IsEmpty())
+	{
+		return GraphFailure(TEXT("Graph and FunctionName are required."));
+	}
+	UK2Node_CallFunction* Node = NewObject<UK2Node_CallFunction>(Graph);
+	Node->FunctionReference.SetSelfMember(FName(*FunctionName));
+	Node->AllocateDefaultPins();
+	Graph->AddNode(Node, true, false);
+	Node->NodePosX = 400;
+	Node->NodePosY = 200;
+	OutNodePath = Node->GetPathName();
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationGraphLibrary::AddSwitchIntNode(
+	UEdGraph* Graph,
+	const TArray<int32>& Cases,
+	FString& OutNodePath)
+{
+	if (Graph == nullptr)
+	{
+		return GraphFailure(TEXT("Graph is null."));
+	}
+	FGraphNodeCreator<UK2Node_SwitchInteger> Creator(*Graph);
+	UK2Node_SwitchInteger* Node = Creator.CreateNode();
+	Node->NodePosX = 100;
+	Node->NodePosY = 300;
+	Creator.Finalize();
+	for (int32 Index = 0; Index < Cases.Num(); ++Index)
+	{
+		Node->AddPinToSwitchNode();
+	}
+	// Case pins are the exec outputs except the default exec pins.
+	TArray<UEdGraphPin*> CasePins;
+	for (UEdGraphPin* Pin : Node->Pins)
+	{
+		if (Pin != nullptr && Pin->Direction == EGPD_Output && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
+		{
+			CasePins.Add(Pin);
+		}
+	}
+	for (int32 Index = 0; Index < Cases.Num() && Index < CasePins.Num(); ++Index)
+	{
+		CasePins[Index]->PinName = FName(*FString::FromInt(Cases[Index]));
+	}
+	Node->ReconstructNode();
+	OutNodePath = Node->GetPathName();
 	return FEditorAutomationResult::Success();
 }
