@@ -4,6 +4,14 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
+#include "AssetImportTask.h"
+#include "AssetToolsModule.h"
+#include "Engine/Font.h"
+#include "Engine/FontFace.h"
+#include "Fonts/CompositeFont.h"
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -187,6 +195,243 @@ FEditorAutomationResult UEditorAutomationAssetLibrary::UnloadAsset(const FString
 			FString::Printf(TEXT("Asset '%s' is not held by the asset cache."), *AssetPath),
 			TEXT("Pass the exact path string given to LoadAsset; this only releases cached strong references."));
 	}
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationAssetLibrary::ImportTexture(
+	const FString& SourceFilePath,
+	const FString& DestinationPath,
+	const FString& DestinationName,
+	const bool bReplaceExisting,
+	const bool bSave,
+	TArray<FString>& OutImportedPaths)
+{
+	if (!IsInGameThread())
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::NotReady,
+			TEXT("ImportTexture must be called on the game thread."),
+			TEXT("Retry from the editor's game thread."));
+	}
+	if (SourceFilePath.IsEmpty())
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("SourceFilePath is empty."),
+			TEXT("Pass an absolute PNG/TGA/JPG/EXR path on disk."));
+	}
+	if (DestinationPath.IsEmpty() || !DestinationPath.StartsWith(TEXT("/Game/")))
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("DestinationPath '%s' must be a /Game content directory."), *DestinationPath),
+			TEXT("Example: /Game/EditorAutomationSmoke/Textures."));
+	}
+
+	const FString FullSource = FPaths::ConvertRelativePathToFull(SourceFilePath);
+	if (!IFileManager::Get().FileExists(*FullSource))
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::NotFound,
+			FString::Printf(TEXT("Source texture file '%s' was not found."), *FullSource));
+	}
+
+	const FString SourceExtension = FPaths::GetExtension(FullSource).ToLower();
+	static const TSet<FString> SupportedExtensions = {
+		TEXT("png"), TEXT("tga"), TEXT("jpg"), TEXT("jpeg"), TEXT("bmp"), TEXT("exr"), TEXT("hdr"), TEXT("dds")
+	};
+	if (!SupportedExtensions.Contains(SourceExtension))
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Unsupported texture extension '.%s'."), *SourceExtension),
+			TEXT("Use PNG, TGA, JPG, BMP, EXR, HDR or DDS."));
+	}
+
+	FString DestinationDirectory = DestinationPath;
+	while (DestinationDirectory.EndsWith(TEXT("/")))
+	{
+		DestinationDirectory.LeftChopInline(1);
+	}
+
+	FString DestinationDiskPath;
+	if (FPackageName::TryConvertLongPackageNameToFilename(DestinationDirectory, DestinationDiskPath))
+	{
+		IFileManager::Get().MakeDirectory(*DestinationDiskPath, true);
+	}
+
+	UAssetImportTask* Task = NewObject<UAssetImportTask>();
+	Task->Filename = FullSource;
+	Task->DestinationPath = DestinationDirectory;
+	Task->DestinationName = DestinationName;
+	Task->bReplaceExisting = bReplaceExisting;
+	Task->bReplaceExistingSettings = bReplaceExisting;
+	Task->bAutomated = true;
+	Task->bSave = bSave;
+	Task->bAsync = false;
+
+	TArray<UAssetImportTask*> Tasks;
+	Tasks.Add(Task);
+	FAssetToolsModule& AssetToolsModule = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools"));
+	AssetToolsModule.Get().ImportAssetTasks(Tasks);
+
+	for (UObject* Imported : Task->GetObjects())
+	{
+		if (Imported != nullptr)
+		{
+			OutImportedPaths.AddUnique(Imported->GetPathName());
+		}
+	}
+	for (const FString& ImportedPath : Task->ImportedObjectPaths)
+	{
+		if (!ImportedPath.IsEmpty())
+		{
+			OutImportedPaths.AddUnique(ImportedPath);
+		}
+	}
+	if (OutImportedPaths.Num() == 0)
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::EditorRefused,
+			FString::Printf(TEXT("Importing '%s' produced no assets."), *FullSource),
+			TEXT("Check the source file and destination content directory."));
+	}
+	return FEditorAutomationResult::Success();
+}
+
+FEditorAutomationResult UEditorAutomationAssetLibrary::ImportFont(
+	const FString& SourceFilePath,
+	const FString& DestinationPath,
+	const FString& FontName,
+	const bool bReplaceExisting,
+	const bool bSave,
+	FString& OutFontPath)
+{
+	if (!IsInGameThread())
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::NotReady,
+			TEXT("ImportFont must be called on the game thread."));
+	}
+	if (SourceFilePath.IsEmpty())
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("SourceFilePath is empty."),
+			TEXT("Pass an absolute TTF or OTF path on disk."));
+	}
+	if (DestinationPath.IsEmpty() || !DestinationPath.StartsWith(TEXT("/Game/")))
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("DestinationPath must be a /Game content directory."),
+			TEXT("Example: /Game/UI/Fonts."));
+	}
+	if (FontName.IsEmpty())
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::InvalidArgument,
+			TEXT("FontName is empty."));
+	}
+
+	const FString FullSource = FPaths::ConvertRelativePathToFull(SourceFilePath);
+	if (!IFileManager::Get().FileExists(*FullSource))
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::NotFound,
+			FString::Printf(TEXT("Source font file '%s' was not found."), *FullSource));
+	}
+	const FString Extension = FPaths::GetExtension(FullSource).ToLower();
+	if (Extension != TEXT("ttf") && Extension != TEXT("otf"))
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::InvalidArgument,
+			FString::Printf(TEXT("Unsupported font extension '.%s'."), *Extension),
+			TEXT("Use TTF or OTF."));
+	}
+
+	FString DestinationDirectory = DestinationPath;
+	while (DestinationDirectory.EndsWith(TEXT("/")))
+	{
+		DestinationDirectory.LeftChopInline(1);
+	}
+	const FString PackageName = DestinationDirectory + TEXT("/") + FontName;
+	if (FPackageName::DoesPackageExist(PackageName) || LoadObject<UObject>(nullptr, *PackageName) != nullptr)
+	{
+		if (!bReplaceExisting)
+		{
+			return FEditorAutomationResult::Failure(
+				EEditorAutomationResultCode::InvalidArgument,
+				FString::Printf(TEXT("Font asset '%s' already exists."), *PackageName),
+				TEXT("Pass bReplaceExisting=true to replace it."));
+		}
+	}
+
+	TArray<uint8> FontBytes;
+	if (!FFileHelper::LoadFileToArray(FontBytes, *FullSource))
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::EditorRefused,
+			FString::Printf(TEXT("Could not read font file '%s'."), *FullSource));
+	}
+
+	UPackage* Package = CreatePackage(*PackageName);
+	if (Package == nullptr)
+	{
+		return FEditorAutomationResult::Failure(
+			EEditorAutomationResultCode::EditorRefused,
+			FString::Printf(TEXT("Could not create package '%s'."), *PackageName));
+	}
+
+	if (bReplaceExisting)
+	{
+		if (UObject* OldFont = FindObject<UObject>(Package, *FontName))
+		{
+			OldFont->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+		}
+		if (UObject* OldFace = FindObject<UObject>(Package, *(FontName + TEXT("_Face"))))
+		{
+			OldFace->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+		}
+	}
+
+	UFontFace* FontFace = NewObject<UFontFace>(
+		Package,
+		FName(*(FontName + TEXT("_Face"))),
+		RF_Public | RF_Standalone);
+	FontFace->SourceFilename = FullSource;
+	FontFace->Hinting = EFontHinting::Default;
+	FontFace->LoadingPolicy = EFontLoadingPolicy::Inline;
+	FontFace->FontFaceData = FFontFaceData::MakeFontFaceData(MoveTemp(FontBytes));
+	FontFace->CacheSubFaces();
+
+	UFont* Font = NewObject<UFont>(Package, FName(*FontName), RF_Public | RF_Standalone);
+	Font->FontCacheType = EFontCacheType::Runtime;
+	Font->CompositeFont.DefaultTypeface.Fonts.Empty();
+	FTypefaceEntry Entry(FName(TEXT("Default")));
+	Entry.Font = FFontData(FontFace);
+	Font->CompositeFont.DefaultTypeface.Fonts.Add(Entry);
+	Font->MarkPackageDirty();
+	FAssetRegistryModule::AssetCreated(Font);
+
+	if (bSave)
+	{
+		const FString FileName = FPackageName::LongPackageNameToFilename(
+			PackageName,
+			FPackageName::GetAssetPackageExtension());
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+		SaveArgs.SaveFlags = SAVE_NoError;
+		SaveArgs.bSlowTask = false;
+		if (!UPackage::SavePackage(Package, Font, *FileName, SaveArgs))
+		{
+			return FEditorAutomationResult::Failure(
+				EEditorAutomationResultCode::EditorRefused,
+				FString::Printf(TEXT("Failed to save font package '%s'."), *PackageName));
+		}
+	}
+
+	OutFontPath = Font->GetPathName();
 	return FEditorAutomationResult::Success();
 }
 

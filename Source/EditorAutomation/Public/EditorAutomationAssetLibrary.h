@@ -76,6 +76,37 @@ public:
 	static FEditorAutomationResult UnloadAsset(const FString& AssetPath);
 
 	/**
+	 * Import one texture file from disk into the Content Browser.
+	 *
+	 * The extension selects the engine factory (PNG/TGA/JPG/EXR/...). The
+	 * destination is a /Game package directory; the imported object name comes
+	 * from the source filename unless DestinationName is supplied.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationAsset")
+	static FEditorAutomationResult ImportTexture(
+		const FString& SourceFilePath,
+		const FString& DestinationPath,
+		const FString& DestinationName,
+		bool bReplaceExisting,
+		bool bSave,
+		TArray<FString>& OutImportedPaths);
+
+	/**
+	 * Import one TTF/OTF file and create a runtime UFont asset around its font face.
+	 *
+	 * UFontFace alone cannot be used by FSlateFontInfo; this creates a UFont with
+	 * a Runtime composite typeface whose default face is the imported file.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomationAsset")
+	static FEditorAutomationResult ImportFont(
+		const FString& SourceFilePath,
+		const FString& DestinationPath,
+		const FString& FontName,
+		bool bReplaceExisting,
+		bool bSave,
+		FString& OutFontPath);
+
+	/**
 	 * Every loaded package with unsaved changes (maps and content; transient packages are skipped).
 	 *
 	 * Read-only: inspect this before closing the editor or restarting the host, then ask the

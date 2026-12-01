@@ -21,6 +21,7 @@ public class EditorAutomation : ModuleRules
 		{
 			"UnrealEd",
 			"AssetRegistry",
+			"AssetTools",
 			"BlueprintGraph",
 			"Kismet",
 			"LevelEditor",
