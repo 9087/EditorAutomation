@@ -15,6 +15,7 @@
 - 反射：`GetEnumInfo`、`GetStructInfo`、`GetClassInfo`、`GetFunctionInfo`、`GetPropertyType`
 - 对象访问：`GetObjectClass`、`GetPropertyValue`、`SetPropertyValue`、`CallFunction`、
   `CallFunctions`（一次往返批量调用多个函数）
+- DataTable：`GetDataTableInfo`、`GetDataTableRow`、`SetDataTableRow`、`AddDataTableRow`、`RemoveDataTableRow` —— 行 JSON 进出，写入后刷新已打开的 DataTable 编辑器
 - 诊断：`GetRecentLog` —— 模块加载时挂载内存环形缓冲（4096 行），记录引擎输出日志中的
   Warning/Error 行，可按严重级别与分类过滤
 - PIE：`StartPIE`、`StopPIE`、`IsPIERunning`、`CaptureScreenshot`（游戏画面 / 编辑器窗口统一入口）、
@@ -33,7 +34,7 @@
 
 完整的线上协议（参数、结果字段、错误码、Type 字符串语法、value-JSON 编码与传输注意事项）见 [`docs/api.md`](docs/api.md)（英文）。
 
-已实现能力：资产/关卡/PIE 控制、反射与嵌套 JSON 对象访问、Blueprint 图表编辑、
+已实现能力：资产/关卡/PIE 控制、DataTable 行读写、反射与嵌套 JSON 对象访问、Blueprint 图表编辑、
 UMG 设计期控件树读写与 UMG 运行时观察。后续计划：通用 Details 引擎、动画读写与评估。
 
 ## 版本
@@ -62,6 +63,7 @@ Source/EditorAutomation/           编辑器模块
   Public/EditorAutomationGraphLibrary.h  Blueprint 图表编辑
   Public/EditorAutomationLevelLibrary.h       关卡操作
   Public/EditorAutomationAssetLibrary.h       资产查询
+Public/EditorAutomationDataTableLibrary.h   DataTable 行读写（按行 JSON）
   Public/EditorAutomationUMGLibrary.h         UMG 运行时观察（PIE）
   Public/EditorAutomationUMGEditorLibrary.h   UMG 设计期控件树读写
   Public/EditorAutomationLogCapture.h         内存日志类型

@@ -665,6 +665,25 @@ Path syntax errors are reported as `InvalidArgument` by all three functions; res
 
 ---
 
+### 5.15 DataTable functions
+
+`UEditorAutomationDataTableLibrary`, reachable as
+`/Script/EditorAutomation.Default__EditorAutomationDataTableLibrary`. All five return the one
+`FEditorAutomationResult` envelope; their data arrives through the out parameter(s).
+
+| Function | Inputs | Outputs |
+| --- | --- | --- |
+| `GetDataTableInfo(DataTable)` | `DataTable`: object path or long package name | `OutInfo`: `{ TablePath, RowStructType, RowStructPath, RowCount, RowNames, bRowNamesTruncated, bDirty }` — row names are capped at 2048, `RowCount` still reports the whole table |
+| `GetDataTableRow(DataTable, RowName)` | row name | `bFound` (a missing row is data, not an error), `OutRowJson`: the row as pretty JSON keyed by the row struct's fields |
+| `SetDataTableRow(DataTable, RowName, RowJson)` | the whole row as one JSON object | `bChanged` — fails when the row does not exist |
+| `AddDataTableRow(DataTable, RowName, RowJson)` | the whole row as one JSON object | `bAdded` — fails when the row already exists |
+| `RemoveDataTableRow(DataTable, RowName)` | row name | `bRemoved` — fails when the row does not exist |
+
+Row JSON uses the ordinary `FJsonObjectConverter` mapping: object fields are object keys, enums are
+numbers, a name field is a string and nested structs are nested objects. Every write calls
+`Modify()`, marks the package dirty and broadcasts `FDataTableEditorUtils`' change, so an open
+DataTable editor refreshes instead of showing stale rows.
+
 ## 7. Remote Control transport notes
 
 - Endpoint: `PUT http://127.0.0.1:30010/remote/object/call`.

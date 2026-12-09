@@ -17,6 +17,7 @@ The first RC-infrastructure slice is implemented and covered by automation tests
 - reflection: `GetEnumInfo`, `GetStructInfo`, `GetClassInfo`, `GetFunctionInfo`, `GetPropertyType`
 - object access: `GetObjectClass`, `GetPropertyValue`, `SetPropertyValue`, `CallFunction`,
   `CallFunctions` (batch several calls in one round trip)
+- DataTable: `GetDataTableInfo`, `GetDataTableRow`, `SetDataTableRow`, `AddDataTableRow`, `RemoveDataTableRow` — row JSON in and out, with an open DataTable editor refreshed after a write
 - diagnostics: `GetRecentLog` — an in-memory ring buffer (4096 lines) of warning/error lines
   captured from the engine output log at module load, filterable by severity and category
 - PIE: `StartPIE`, `StopPIE`, `IsPIERunning`, `CaptureScreenshot` (one entry point for the game
@@ -42,7 +43,7 @@ can read the reason without touching log files.
 The full wire contract — parameters, result fields, error codes, the Type-string grammar, the value-JSON
 encoding and transport caveats — is documented in [`docs/api.md`](docs/api.md).
 
-Capabilities implemented so far: asset/level/PIE control, reflection and nested-JSON object access,
+Capabilities implemented so far: asset/level/PIE control, DataTable row reads and writes, reflection and nested-JSON object access,
 Blueprint graph authoring, UMG design-time widget-tree editing and UMG runtime observation.
 Planned next: a generic Details engine and animation read/write/evaluation.
 
@@ -77,6 +78,7 @@ Source/EditorAutomation/           the editor module
   Public/EditorAutomationGraphLibrary.h       Blueprint graph authoring
   Public/EditorAutomationLevelLibrary.h       level operations
   Public/EditorAutomationAssetLibrary.h       asset queries
+  Public/EditorAutomationDataTableLibrary.h   DataTable row reads/writes (JSON per row)
   Public/EditorAutomationUMGLibrary.h         UMG runtime observation (PIE)
   Public/EditorAutomationUMGEditorLibrary.h   UMG design-time widget tree editing
   Public/EditorAutomationLog.h                LogEditorAutomation category
