@@ -678,11 +678,14 @@ Path syntax errors are reported as `InvalidArgument` by all three functions; res
 | `SetDataTableRow(DataTable, RowName, RowJson)` | the whole row as one JSON object | `bChanged` — fails when the row does not exist |
 | `AddDataTableRow(DataTable, RowName, RowJson)` | the whole row as one JSON object | `bAdded` — fails when the row already exists |
 | `RemoveDataTableRow(DataTable, RowName)` | row name | `bRemoved` — fails when the row does not exist |
+| `CreateDataTable(AssetPath, RowStructType, bReplaceExisting, bSave)` | content path, optional canonical row-struct Type | `OutTablePath` — creates the asset; without `bSave` it stays unsaved in the content browser |
+| `DeleteDataTable(DataTable)` | object path or package name | `bDeleted` — deletes the asset and its package |
 
-Row JSON uses the ordinary `FJsonObjectConverter` mapping: object fields are object keys, enums are
-numbers, a name field is a string and nested structs are nested objects. Every write calls
+Row JSON uses the ordinary `FJsonObjectConverter` mapping: object fields are object keys and nested
+structs are nested objects. On UE 5.8 the converter writes camelCase keys and enum entry names, and a
+write accepts both the reflected field names and that form (an enum value may be a number or a name). Every write calls
 `Modify()`, marks the package dirty and broadcasts `FDataTableEditorUtils`' change, so an open
-DataTable editor refreshes instead of showing stale rows.
+DataTable editor refreshes instead of showing stale rows. `CreateDataTable` takes an optional canonical row-struct Type (empty creates a table with no row struct); `DeleteDataTable` removes the asset and its package.
 
 ## 7. Remote Control transport notes
 

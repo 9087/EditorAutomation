@@ -98,4 +98,27 @@ public:
 		const FString& DataTable,
 		const FString& RowName,
 		bool& bRemoved);
+
+	/**
+	 * Create one DataTable asset.
+	 *
+	 * AssetPath is a package path ("/Game/Data/DT_X") or an object path
+	 * ("/Game/Data/DT_X.DT_X"). RowStructType is a canonical "struct(...)" Type or a
+	 * struct object path; an empty value creates a table without a row struct (one
+	 * can be picked in the DataTable editor later). bSave writes the package to
+	 * disk; without it the new asset stays unsaved in the content browser.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomation|DataTable")
+	static FEditorAutomationResult CreateDataTable(
+		const FString& AssetPath,
+		const FString& RowStructType,
+		bool bReplaceExisting,
+		bool bSave,
+		FString& OutTablePath);
+
+	/** Delete one DataTable asset (object path or package name); bDeleted reports the outcome. */
+	UFUNCTION(BlueprintCallable, Category = "EditorAutomation|DataTable")
+	static FEditorAutomationResult DeleteDataTable(
+		const FString& DataTable,
+		bool& bDeleted);
 };

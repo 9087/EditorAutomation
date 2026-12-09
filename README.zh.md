@@ -15,7 +15,7 @@
 - 反射：`GetEnumInfo`、`GetStructInfo`、`GetClassInfo`、`GetFunctionInfo`、`GetPropertyType`
 - 对象访问：`GetObjectClass`、`GetPropertyValue`、`SetPropertyValue`、`CallFunction`、
   `CallFunctions`（一次往返批量调用多个函数）
-- DataTable：`GetDataTableInfo`、`GetDataTableRow`、`SetDataTableRow`、`AddDataTableRow`、`RemoveDataTableRow` —— 行 JSON 进出，写入后刷新已打开的 DataTable 编辑器
+- DataTable：`GetDataTableInfo`、`GetDataTableRow`、`SetDataTableRow`、`AddDataTableRow`、`RemoveDataTableRow` —— 行 JSON 进出，写入后刷新已打开的 DataTable 编辑器；另有 `CreateDataTable`、`DeleteDataTable` 负责数据表资产本身
 - 诊断：`GetRecentLog` —— 模块加载时挂载内存环形缓冲（4096 行），记录引擎输出日志中的
   Warning/Error 行，可按严重级别与分类过滤
 - PIE：`StartPIE`、`StopPIE`、`IsPIERunning`、`CaptureScreenshot`（游戏画面 / 编辑器窗口统一入口）、

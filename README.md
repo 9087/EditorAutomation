@@ -17,7 +17,7 @@ The first RC-infrastructure slice is implemented and covered by automation tests
 - reflection: `GetEnumInfo`, `GetStructInfo`, `GetClassInfo`, `GetFunctionInfo`, `GetPropertyType`
 - object access: `GetObjectClass`, `GetPropertyValue`, `SetPropertyValue`, `CallFunction`,
   `CallFunctions` (batch several calls in one round trip)
-- DataTable: `GetDataTableInfo`, `GetDataTableRow`, `SetDataTableRow`, `AddDataTableRow`, `RemoveDataTableRow` — row JSON in and out, with an open DataTable editor refreshed after a write
+- DataTable: `GetDataTableInfo`, `GetDataTableRow`, `SetDataTableRow`, `AddDataTableRow`, `RemoveDataTableRow` — row JSON in and out, with an open DataTable editor refreshed after a write — plus `CreateDataTable` and `DeleteDataTable` for the asset itself
 - diagnostics: `GetRecentLog` — an in-memory ring buffer (4096 lines) of warning/error lines
   captured from the engine output log at module load, filterable by severity and category
 - PIE: `StartPIE`, `StopPIE`, `IsPIERunning`, `CaptureScreenshot` (one entry point for the game
